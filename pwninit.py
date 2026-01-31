@@ -483,7 +483,12 @@ def write_solvepy(binary, libraries, template=None):
         ld_name = config.TEMPLATE_LD_NAME
         bindings.append(f"{ld_name} = ELF({ld!r}, checksec=False)")
     with open("solve.py", "w+") as f:
-        f.write(script.format(bindings="\n".join(bindings)))
+        f.write(script.format(
+            bindings="\n".join(bindings),
+            bin_path=repr(binary),
+            libc_path=repr(libc),
+            ld_path=repr(ld)
+        ))
     utils.chmod_x("solve.py")
     log.success("Successfully written solve.py")
     return True
