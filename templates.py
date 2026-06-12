@@ -15,7 +15,10 @@ def get_available_templates():
 
 
 def get_template(name):
-    path = os.path.join(get_templates_folder(), f"{name}.py")
+    if os.path.isfile(name):
+        path = name
+    else:
+        path = os.path.join(get_templates_folder(), f"{name}.py")
     try:
         f = open(path, "r")
     except OSError:

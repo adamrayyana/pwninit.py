@@ -482,8 +482,14 @@ def write_solvepy(binary, libraries, template=None):
     if ld:
         ld_name = config.TEMPLATE_LD_NAME
         bindings.append(f"{ld_name} = ELF({ld!r}, checksec=False)")
+    context = {
+        "bindings": "\n".join(bindings),
+        "bin_path": repr(binary),
+        "libc_path": repr(libc),
+        "ld_path": repr(ld),
+    }
     with open("solve.py", "w+") as f:
-        f.write(script.format(bindings="\n".join(bindings)))
+        f.write(script.format(**context))
     utils.chmod_x("solve.py")
     log.success("Successfully written solve.py")
     return True
@@ -495,19 +501,42 @@ def get_libc_version(libc, arch=None):
     except OSError as exception:
         log.fatal(f"Can't open libc for reading: {exception!r}")
 
+    best_version = None
     with f:
         for line in f:
             parts = line.split(b"GNU C Library ", 1)
             if len(parts) == 2:
-                version = LibcVersion(parts[1].decode(), arch)
-                log.info(f"libc version: {version}")
-                if version.is_custom:
-                    # pkgname is None here as well
-                    # but the reason for it here is custom compilation
-                    log.warning("Libc appears to be custom-compiled")
-                elif version.pkgname is None:
-                    log.warning("Name of package not present in libc version string")
-                return version
+                try:
+                    # Use ignore errors to handle binary data potentially mixed in the line
+                    decoded_line = parts[1].decode(errors="ignore")
+                    version = LibcVersion(decoded_line, arch)
+                    
+                    # If parsing failed (version.version represents the tuple), skip
+                    if not version.version:
+                        continue
+                        
+                    # If this is our first find, keep it
+                    if best_version is None:
+                        best_version = version
+                    
+                    # If we found a non-custom version, this is definitely better than a custom one.
+                    # We can stop searching if we want, or keep searching to be thorough.
+                    # Usually the distro-patched string is the one we want.
+                    if not version.is_custom:
+                        best_version = version
+                        break # Found a good one, stop.
+                        
+                except Exception:
+                    continue
+                    
+    if best_version:
+        log.info(f"libc version: {best_version}")
+        if best_version.is_custom:
+            log.warning("Libc appears to be custom-compiled")
+        elif best_version.pkgname is None:
+            log.warning("Name of package not present in libc version string")
+        return best_version
+
     log.error("Failed to find libc version")
     return None
 
@@ -534,8 +563,12 @@ if __name__ == "__main__":
         help="Use patchelf for patching the binary")
     ap.add_argument("-l", "--libs", default=None, dest="libs",
         help="Path of folder to store libraries in (ignored if binary is static)")
-    ap.add_argument("-t", "--template", default=config.DEFAULT_TEMPLATE,
-        dest="template", choices=templates.get_available_templates(),
+    default_template = config.DEFAULT_TEMPLATE
+    if os.path.exists("my_template.py"):
+        default_template = "my_template.py"
+
+    ap.add_argument("-t", "--template", default=default_template,
+        dest="template",
         help=("Template of solve script. "
             f"Templates are stored in {templates.get_templates_folder()}"))
     ap.add_argument("-o", "--output", default=None, dest="output",
