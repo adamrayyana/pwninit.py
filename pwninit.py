@@ -472,7 +472,10 @@ def write_solvepy(binary, libraries, template=None):
         return False
     bindings = []
     binary_name = config.TEMPLATE_BINARY_NAME
-    bindings.append(f"{binary_name} = context.binary = ELF({binary!r})")
+    if binary is not None:
+        bindings.append(f"{binary_name} = context.binary = ELF({binary!r})")
+    else:
+        bindings.append(f"{binary_name} = None")
     # these may not exist if the binary is static
     libc = libraries.get("libc", None)
     ld = libraries.get("ld", None)
@@ -580,42 +583,46 @@ if __name__ == "__main__":
     do_patch = not args.no_patch
     do_solvepy = not args.no_solvepy
     binary, libraries = find_binaries(binary=args.binary, libc=args.libc, ld=args.ld)
+    dynamic = None
     if binary is None:
-        log.fatal("No binary was supplied or found!")
-    with open(binary, "rb") as f:
-        elf = ELFFile(f)
-        arch = elfutils.get_arch(elf)
-        requested_linker = elfutils.get_interp(elf)
-        dynamic = elfutils.get_dynamic(elf)
-        log.info(f"bin: {binary} ({arch = })")
-        if dynamic:
-            needed = elfutils.get_needed_from_dynamic(dynamic)
-            runpath = elfutils.get_runpath_from_dynamic(dynamic)
-            if runpath:
-                log.info(f"RUNPATH: {runpath}")
-            runpath_libs = {}
-            for path in runpath:
-                if not os.path.isdir(path):
-                    continue
-                find_binaries(binary=binary, folder=path, libraries=runpath_libs)
-            dont_patch = set()
-            for needed_lib in needed:
-                lib_name = get_lib_name(needed_lib)
-                if not utils.is_basename(needed_lib) and elfutils.is_elf(needed_lib):
-                    dont_patch.add(needed_lib)
-                    libraries[lib_name] = needed_lib
-                if utils.is_basename(needed_lib) and lib_name in runpath_libs:
-                    dont_patch.add(needed_lib)
-            # check if this exists?
-            if requested_linker and not os.path.isabs(requested_linker) and elfutils.is_elf(requested_linker):
-                # normally an absolute path, so this means it's definitely patched
-                dont_patch.add(requested_linker)
-                libraries["ld"] = requested_linker
-            #if not any(lambda x: requested_linker.startswith(x), ["/lib/", "/lib64/"]):
-            #    dont_patch.add(requested_linker)
-            libraries = runpath_libs | libraries
+        log.warning("No binary was supplied or found! Only generating solve.py")
+    else:
+        with open(binary, "rb") as f:
+            elf = ELFFile(f)
+            arch = elfutils.get_arch(elf)
+            requested_linker = elfutils.get_interp(elf)
+            dynamic = elfutils.get_dynamic(elf)
+            log.info(f"bin: {binary} ({arch = })")
+            if dynamic:
+                needed = elfutils.get_needed_from_dynamic(dynamic)
+                runpath = elfutils.get_runpath_from_dynamic(dynamic)
+                if runpath:
+                    log.info(f"RUNPATH: {runpath}")
+                runpath_libs = {}
+                for path in runpath:
+                    if not os.path.isdir(path):
+                        continue
+                    find_binaries(binary=binary, folder=path, libraries=runpath_libs)
+                dont_patch = set()
+                for needed_lib in needed:
+                    lib_name = get_lib_name(needed_lib)
+                    if not utils.is_basename(needed_lib) and elfutils.is_elf(needed_lib):
+                        dont_patch.add(needed_lib)
+                        libraries[lib_name] = needed_lib
+                    if utils.is_basename(needed_lib) and lib_name in runpath_libs:
+                        dont_patch.add(needed_lib)
+                # check if this exists?
+                if requested_linker and not os.path.isabs(requested_linker) and elfutils.is_elf(requested_linker):
+                    # normally an absolute path, so this means it's definitely patched
+                    dont_patch.add(requested_linker)
+                    libraries["ld"] = requested_linker
+                #if not any(lambda x: requested_linker.startswith(x), ["/lib/", "/lib64/"]):
+                #    dont_patch.add(requested_linker)
+                libraries = runpath_libs | libraries
 
-    if dynamic is None:
+    if binary is None:
+        do_patch = False
+    elif dynamic is None:
         libraries = {}
         do_patch = False
         log.warning("Binary is statically linked, not patching the binary")
@@ -700,7 +707,8 @@ if __name__ == "__main__":
             log.info("Patching binary manually")
             binary = patch_binary(binary, libraries, output=args.output, dont_patch=dont_patch)
 
-    utils.chmod_x(binary)
+    if binary is not None:
+        utils.chmod_x(binary)
     if do_solvepy:
         print()
         log.info("Writing solve.py")

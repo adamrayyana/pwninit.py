@@ -6,14 +6,14 @@ from keystone import *
 from capstone import *
 
 bin_path = {bin_path}
-exe = context.binary = ELF(args.EXE or bin_path)
+exe = context.binary = ELF(args.EXE or bin_path) if args.EXE or bin_path else None
 context.terminal = 'wt.exe wsl'.split()
 context.log_level = 'debug' if args.DEBUG else 'info'
 _, host, port = 'nc host port'.split()
 
 libc_path = {libc_path}
 ld_path = {ld_path}
-libc = ELF(libc_path) if libc_path else exe.libc
+libc = ELF(libc_path) if libc_path else (exe.libc if exe else None)
 ld = ELF(ld_path) if ld_path else None
 
 class LogAddressHex:
