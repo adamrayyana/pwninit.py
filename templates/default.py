@@ -6,7 +6,10 @@ from keystone import *
 from capstone import *
 
 bin_path = {bin_path}
-exe = context.binary = ELF(args.EXE or bin_path) if args.EXE or bin_path else None
+if args.EXE or bin_path:
+    exe = context.binary = ELF(args.EXE or bin_path)
+else:
+    exe = None
 context.terminal = 'wt.exe wsl'.split()
 context.log_level = 'debug' if args.DEBUG else 'info'
 _, host, port = 'nc host port'.split()
