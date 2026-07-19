@@ -333,32 +333,32 @@ def get_stripped_libraries(libraries):
 def unstrip_libraries(libraries, version):
     tempdir = tempfile.mkdtemp()
     debug_syms = {}
-    tar = None
     for url in version.libc_dbg_pkgurls:
         log.info(f"Fetching debug symbols from {url}")
         with deb.DebPackage(url) as pkg:
-            if pkg.tar is not None:
-                tar = pkg.tar
+            if pkg.tar is None:
+                log.warning(f"Debug package unavailable from {url}: {pkg.error!r}")
+                continue
+            for name in pkg.tar.getnames():
+                basename = os.path.basename(name)
+                for lib, debug_link, crc32 in libraries:
+                    if debug_link != basename:
+                        continue
+                    fileobj = pkg.tar.extractfile(name)
+                    if utils.crc32_fileobj(fileobj) != crc32:
+                        continue
+                    fileobj.seek(0)
+                    debug_sym = os.path.join(tempdir, basename)
+                    with open(debug_sym, "wb+") as f, fileobj:
+                        shutil.copyfileobj(fileobj, f)
+                    debug_syms[lib] = debug_sym
+                    break
+            if debug_syms:
                 break
-            log.warning(f"Debug package unavailable from {url}: {pkg.error!r}")
-    if tar is None:
+    if not debug_syms:
         log.error("Failed to fetch debug symbols from all configured sources")
         shutil.rmtree(tempdir)
         return False
-    for name in tar.getnames():
-        basename = os.path.basename(name)
-        for lib, debug_link, crc32 in libraries:
-            if debug_link != basename:
-                continue
-            fileobj = tar.extractfile(name)
-            if utils.crc32_fileobj(fileobj) != crc32:
-                continue
-            fileobj.seek(0)
-            debug_sym = os.path.join(tempdir, basename)
-            with open(debug_sym, "wb+") as f, fileobj:
-                shutil.copyfileobj(fileobj, f)
-            debug_syms[lib] = debug_sym
-            break
     for lib, _, _ in libraries:
         debug_sym = debug_syms.get(lib, None)
         if debug_sym:
