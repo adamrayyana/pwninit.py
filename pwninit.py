@@ -111,6 +111,24 @@ class LibcVersion:
             # https://deb.sipwise.com/debian/pool/main/g/glibc/
         return None
 
+    @property
+    def pkgurl_bases(self):
+        """Possible package locations, ordered from the normal pool to legacy URLs."""
+        if self.os == "Ubuntu":
+            return (
+                "https://archive.ubuntu.com/ubuntu/pool/main/g/glibc/",
+                "https://security.ubuntu.com/ubuntu/pool/main/g/glibc/",
+                "https://launchpad.net/ubuntu/+archive/primary/+files/",
+            )
+        if self.os == "Debian" and self.is_glibc:
+            return ("https://deb.debian.org/debian/pool/main/g/glibc/",)
+        return ()
+
+    def pkgurl_candidates(self, debname):
+        if debname is None:
+            return ()
+        return tuple(base + debname for base in self.pkgurl_bases)
+
     def _format_pkgurl(self, debname):
         base = self.base_pkgurl
         if base is None or debname is None:
@@ -124,6 +142,10 @@ class LibcVersion:
     @property
     def libc_dbg_pkgurl(self):
         return self._format_pkgurl(self.libc_dbg_debname)
+
+    @property
+    def libc_dbg_pkgurls(self):
+        return self.pkgurl_candidates(self.libc_dbg_debname)
 
     @property
     def libc_src_pkgurl(self):
@@ -311,28 +333,32 @@ def get_stripped_libraries(libraries):
 def unstrip_libraries(libraries, version):
     tempdir = tempfile.mkdtemp()
     debug_syms = {}
-    url = version.libc_dbg_pkgurl
-    log.info(f"Fetching debug symbols from {url}")
-    with deb.DebPackage(url) as pkg:
-        tar = pkg.tar
-        if tar is None:
-            log.error(f"Failed to fetch files: {pkg.error!r}")
-            shutil.rmtree(tempdir)
-            return False
-        for name in tar.getnames():
-            basename = os.path.basename(name)
-            for lib, debug_link, crc32 in libraries:
-                if debug_link != basename:
-                    continue
-                fileobj = tar.extractfile(name)
-                if utils.crc32_fileobj(fileobj) != crc32:
-                    continue
-                fileobj.seek(0)
-                debug_sym = os.path.join(tempdir, basename)
-                with open(debug_sym, "wb+") as f, fileobj:
-                    shutil.copyfileobj(fileobj, f)
-                debug_syms[lib] = debug_sym
+    tar = None
+    for url in version.libc_dbg_pkgurls:
+        log.info(f"Fetching debug symbols from {url}")
+        with deb.DebPackage(url) as pkg:
+            if pkg.tar is not None:
+                tar = pkg.tar
                 break
+            log.warning(f"Debug package unavailable from {url}: {pkg.error!r}")
+    if tar is None:
+        log.error("Failed to fetch debug symbols from all configured sources")
+        shutil.rmtree(tempdir)
+        return False
+    for name in tar.getnames():
+        basename = os.path.basename(name)
+        for lib, debug_link, crc32 in libraries:
+            if debug_link != basename:
+                continue
+            fileobj = tar.extractfile(name)
+            if utils.crc32_fileobj(fileobj) != crc32:
+                continue
+            fileobj.seek(0)
+            debug_sym = os.path.join(tempdir, basename)
+            with open(debug_sym, "wb+") as f, fileobj:
+                shutil.copyfileobj(fileobj, f)
+            debug_syms[lib] = debug_sym
+            break
     for lib, _, _ in libraries:
         debug_sym = debug_syms.get(lib, None)
         if debug_sym:
