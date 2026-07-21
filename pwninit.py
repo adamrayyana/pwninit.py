@@ -140,6 +140,10 @@ class LibcVersion:
         return self._format_pkgurl(self.libc_debname)
 
     @property
+    def libc_pkgurls(self):
+        return self.pkgurl_candidates(self.libc_debname)
+
+    @property
     def libc_dbg_pkgurl(self):
         return self._format_pkgurl(self.libc_dbg_debname)
 
@@ -282,33 +286,40 @@ def fetch_missing_libraries(missing, libraries, version):
         name = os.path.basename(needed_lib)
         missing[i] = version.get_libc6_pkg_paths(name)
         dsts.append(name)
-    url = version.libc_pkgurl
     print()
     dsts_list = ', '.join(repr(d) for d in dsts)
-    log.info(f"Fetching {dsts_list} from {url}")
     successes = []
-    with deb.DebPackage(url) as pkg:
-        tar = pkg.tar
-        if tar is None:
-            log.error(f"Failed to fetch files: {pkg.error!r}")
-            return False
-        for files, dst in zip(missing, dsts):
-            fsrc = None
-            for file in files:
-                name = os.path.basename(file)
-                try:
-                    fsrc = tar.extractfile(file)
-                    break
-                except KeyError:
-                    pass
-            else:
-                log.error(f"Failed to fetch {dst!r}")
+    errors = []
+    for url in version.libc_pkgurls:
+        log.info(f"Fetching {dsts_list} from {url}")
+        with deb.DebPackage(url) as pkg:
+            tar = pkg.tar
+            if tar is None:
+                errors.append(f"{url}: {pkg.error}")
                 continue
-
-            with open(dst, "wb+") as fdst, fsrc:
-                shutil.copyfileobj(fsrc, fdst)
-            successes.append(dst)
-            log.success(f"Successfully fetched {dst!r}")
+            for files, dst in zip(missing, dsts):
+                if dst in successes:
+                    continue
+                fsrc = None
+                for file in files:
+                    try:
+                        fsrc = tar.extractfile(file)
+                        break
+                    except KeyError:
+                        pass
+                if fsrc is None:
+                    continue
+                with open(dst, "wb+") as fdst, fsrc:
+                    shutil.copyfileobj(fsrc, fdst)
+                successes.append(dst)
+                log.success(f"Successfully fetched {dst!r}")
+        if len(successes) == len(dsts):
+            break
+    if len(successes) != len(dsts):
+        for dst in set(dsts) - set(successes):
+            log.error(f"Failed to fetch {dst!r}")
+        if errors:
+            log.error("Package download errors: " + "; ".join(errors))
     for lib in successes:
         libraries[get_lib_name(lib)] = lib
     return len(dsts) == len(successes)
@@ -682,6 +693,10 @@ if __name__ == "__main__":
         ld = libraries.get("ld", None)
         if ld is None:
             log.error("Interpreter not found")
+            # Patching only libc while retaining the host interpreter can make
+            # the generated binary abort before main due to loader mismatch.
+            do_patch = False
+            log.warning("Not patching binary without the matching interpreter")
         else:
             try:
                 open(ld, "rb").close()

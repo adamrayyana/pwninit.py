@@ -5,6 +5,8 @@ import tempfile
 
 import requests
 import zstandard
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 import utils
 
@@ -16,19 +18,42 @@ class DebPackage:
         self.error = None
         # fetch deb
         debname = url.split("/")[-1]
+        session = requests.Session()
+        retries = Retry(
+            total=3,
+            connect=3,
+            read=3,
+            backoff_factor=0.5,
+            status_forcelist=(429, 500, 502, 503, 504),
+            allowed_methods=("GET",),
+        )
+        session.mount("http://", HTTPAdapter(max_retries=retries))
+        session.mount("https://", HTTPAdapter(max_retries=retries))
         try:
-            r = requests.get(url, stream=True)
+            r = session.get(url, stream=True, timeout=(10, 60))
         except Exception as exception:
             self.error = str(exception)
+            session.close()
             return
         if r.status_code != 200:
             self.error = f"GET request returned {r.status_code}"
+            r.close()
+            session.close()
             return
         # copy deb to temp folder
         self.tempdir = tempfile.mkdtemp()
         debpath = os.path.join(self.tempdir, debname)
-        with open(debpath, "wb+") as f:
-            shutil.copyfileobj(r.raw, f)
+        try:
+            with open(debpath, "wb+") as f:
+                shutil.copyfileobj(r.raw, f)
+        except Exception as exception:
+            self.error = str(exception)
+            shutil.rmtree(self.tempdir)
+            self.tempdir = None
+            return
+        finally:
+            r.close()
+            session.close()
         # extract data.tar from deb to the same folder
         self.tar = self._get_data_tar(debpath)
 
