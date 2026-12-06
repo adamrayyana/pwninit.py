@@ -3,6 +3,7 @@ import os
 import re
 import shutil
 import tempfile
+import urllib.request
 
 from elftools.elf.elffile import ELFFile
 
@@ -128,6 +129,35 @@ class LibcVersion:
         if debname is None:
             return ()
         return tuple(base + debname for base in self.pkgurl_bases)
+
+    def ubuntu_ddeb_candidates(self, package, directory):
+        """Return matching Ubuntu debug packages from the ddebs directory."""
+        if self.os != "Ubuntu" or self.arch is None:
+            return ()
+        listing_base = f"http://ddebs.ubuntu.com/pool/main/g/{directory}/"
+        package_base = f"https://ddebs.ubuntu.com/pool/main/g/{directory}/"
+        try:
+            with urllib.request.urlopen(listing_base, timeout=20) as response:
+                listing = response.read().decode("utf-8", "replace")
+        except Exception:
+            return ()
+        pattern = rf'href="({re.escape(package)}_[^"/]+_{re.escape(self.arch)}\.(?:ddeb|deb))"'
+        names = sorted(set(re.findall(pattern, listing)), reverse=True)
+        return tuple(package_base + name for name in names)
+
+    def debug_package_candidates(self, package, gcc_major=None):
+        if package == "libc6-dbg":
+            return self.pkgurl_candidates(self.libc_dbg_debname)
+        if self.os != "Ubuntu":
+            return ()
+        # The SONAME does not encode the GCC major. Try supported Ubuntu GCC
+        # directories; the debug-link CRC below selects the exact build.
+        majors = (gcc_major,) if gcc_major is not None else range(16, 7, -1)
+        return tuple(
+            url
+            for major in majors
+            for url in self.ubuntu_ddeb_candidates(package, f"gcc-{major}")
+        )
 
     def _format_pkgurl(self, debname):
         base = self.base_pkgurl
@@ -270,6 +300,60 @@ def find_binaries(binary=None, libc=None, ld=None, folder=".", libraries=None):
     return binary, libraries
 
 
+def find_library_dependencies(needed, libraries, dont_patch=None):
+    """Find the local libraries reachable from a list of DT_NEEDED entries.
+
+    Dynamic loaders do not use a dependency's directory when resolving that
+    dependency's own DT_NEEDED entries. This matters when, for example, a
+    locally supplied libstdc++ needs libm: patching only the executable leaves
+    libstdc++ free to load the host libm alongside the supplied libc.
+
+    Return both the reachable local library paths and unresolved DT_NEEDED
+    names. The latter can be fetched from the matching libc package before
+    walking the graph again.
+    """
+    if dont_patch is None:
+        dont_patch = set()
+
+    pending = [name for name in needed if name not in dont_patch]
+    seen_names = set()
+    seen_paths = set()
+    paths = []
+    missing = []
+    missing_lib_names = set()
+
+    while pending:
+        needed_lib = pending.pop(0)
+        if needed_lib in seen_names:
+            continue
+        seen_names.add(needed_lib)
+
+        lib_name = get_lib_name(needed_lib)
+        path = libraries.get(lib_name)
+        if path is None:
+            if lib_name not in missing_lib_names:
+                missing.append(needed_lib)
+                missing_lib_names.add(lib_name)
+            continue
+
+        # A library may appear under both its SONAME and a convenience symlink.
+        # Only inspect and patch the underlying file once.
+        realpath = os.path.realpath(path)
+        if realpath in seen_paths:
+            continue
+        seen_paths.add(realpath)
+        paths.append(path)
+
+        try:
+            with open(path, "rb") as f:
+                elf = ELFFile(f)
+                pending.extend(elfutils.get_needed(elf))
+        except (OSError, ValueError) as exception:
+            log.error(f"Failed to inspect dependencies of {path!r}: {exception!r}")
+
+    return paths, missing
+
+
 def fetch_missing_libraries(missing, libraries, version):
     missing_list = ', '.join(repr(m) for m in missing)
     if version is None:
@@ -344,28 +428,49 @@ def get_stripped_libraries(libraries):
 def unstrip_libraries(libraries, version):
     tempdir = tempfile.mkdtemp()
     debug_syms = {}
-    for url in version.libc_dbg_pkgurls:
-        log.info(f"Fetching debug symbols from {url}")
-        with deb.DebPackage(url) as pkg:
-            if pkg.tar is None:
-                log.warning(f"Debug package unavailable from {url}: {pkg.error!r}")
-                continue
-            for name in pkg.tar.getnames():
-                basename = os.path.basename(name)
-                for lib, debug_link, crc32 in libraries:
-                    if debug_link != basename:
-                        continue
-                    fileobj = pkg.tar.extractfile(name)
-                    if utils.crc32_fileobj(fileobj) != crc32:
-                        continue
-                    fileobj.seek(0)
-                    debug_sym = os.path.join(tempdir, basename)
-                    with open(debug_sym, "wb+") as f, fileobj:
-                        shutil.copyfileobj(fileobj, f)
-                    debug_syms[lib] = debug_sym
+    gcc_major = None
+    for lib, _, _ in libraries:
+        name = os.path.basename(os.path.realpath(lib))
+        match = re.match(r"libstdc\+\+\.so\.6\.0\.(\d+)$", name)
+        if match:
+            # libstdc++ 6.0.35 is GCC 15, 6.0.34 is GCC 14, etc.
+            gcc_major = int(match.group(1)) - 20
+            break
+    packages = {}
+    for lib, debug_link, crc32 in libraries:
+        name = os.path.basename(os.path.realpath(lib))
+        if name.startswith("libgcc_s"):
+            package = "libgcc-s1-dbgsym"
+        elif name.startswith("libstdc++"):
+            package = "libstdc++6-dbgsym"
+        else:
+            package = "libc6-dbg"
+        packages.setdefault(package, []).append((lib, debug_link, crc32))
+
+    for package, package_libs in packages.items():
+        package_major = gcc_major if package != "libc6-dbg" else None
+        for url in version.debug_package_candidates(package, package_major):
+            log.info(f"Fetching debug symbols from {url}")
+            with deb.DebPackage(url) as pkg:
+                if pkg.tar is None:
+                    log.warning(f"Debug package unavailable from {url}: {pkg.error!r}")
+                    continue
+                for name in pkg.tar.getnames():
+                    basename = os.path.basename(name)
+                    for lib, debug_link, crc32 in package_libs:
+                        if debug_link != basename:
+                            continue
+                        fileobj = pkg.tar.extractfile(name)
+                        if utils.crc32_fileobj(fileobj) != crc32:
+                            continue
+                        fileobj.seek(0)
+                        debug_sym = os.path.join(tempdir, basename)
+                        with open(debug_sym, "wb+") as f, fileobj:
+                            shutil.copyfileobj(fileobj, f)
+                        debug_syms[lib] = debug_sym
+                        break
+                if all(lib in debug_syms for lib, _, _ in package_libs):
                     break
-            if debug_syms:
-                break
     if not debug_syms:
         log.error("Failed to fetch debug symbols from all configured sources")
         shutil.rmtree(tempdir)
@@ -389,15 +494,17 @@ def unstrip_libraries(libraries, version):
     return True
 
 
-def patch_binary(path, libraries, output=None, dont_patch=None):
+def patch_binary(path, libraries, output=None, dont_patch=None,
+                 patch_interpreter=True):
     if dont_patch is None:
         dont_patch = set()
     patches = []
     with open(path, "rb") as f:
         elf = ELFFile(f)
-        interp_patch = elfutils.get_interp_patch(elf)
-        if interp_patch is not None:
-            patches.append(interp_patch)
+        if patch_interpreter:
+            interp_patch = elfutils.get_interp_patch(elf)
+            if interp_patch is not None:
+                patches.append(interp_patch)
         patches += elfutils.get_needed_patches(elf)
 
     with open(path, "rb") as f:
@@ -447,7 +554,8 @@ def patch_binary(path, libraries, output=None, dont_patch=None):
     return output
 
 
-def patch_binary_patchelf(path, libraries, output=None, dont_patch=None):
+def patch_binary_patchelf(path, libraries, output=None, dont_patch=None,
+                          patch_interpreter=True):
     if dont_patch is None:
         dont_patch = set()
     if output is None:
@@ -462,7 +570,7 @@ def patch_binary_patchelf(path, libraries, output=None, dont_patch=None):
     if not os.path.exists(output) or not os.path.samefile(path, output):
         shutil.copyfile(path, output)
     ld = libraries.get("ld", None)
-    if ld:
+    if ld and patch_interpreter:
         if requested_linker not in dont_patch:
             number_of_patches += 1
             ld = utils.basename_to_relpath(ld)
@@ -498,6 +606,24 @@ def patch_binary_patchelf(path, libraries, output=None, dont_patch=None):
             word += "es"
         log.warning(f"Wrote patched binary to {output!r}, with {missing_patches} missing {word}")
     return output
+
+
+def patch_library_dependencies(paths, libraries, use_patchelf=False):
+    """Patch DT_NEEDED entries in reachable local shared libraries in place."""
+    patcher = patch_binary_patchelf if use_patchelf else patch_binary
+    for path in paths:
+        with open(path, "rb") as f:
+            elf = ELFFile(f)
+            needed = elfutils.get_needed(elf)
+        if not any(get_lib_name(name) in libraries for name in needed):
+            continue
+        log.info(f"Patching dependencies in {path!r}")
+        patcher(
+            path,
+            libraries,
+            output=path,
+            patch_interpreter=False,
+        )
 
 
 def write_solvepy(binary, libraries, template=None):
@@ -621,6 +747,7 @@ if __name__ == "__main__":
     do_solvepy = not args.no_solvepy
     binary, libraries = find_binaries(binary=args.binary, libc=args.libc, ld=args.ld)
     dynamic = None
+    dependency_libraries = []
     if binary is None:
         log.warning("No binary was supplied or found! Only generating solve.py")
     else:
@@ -673,21 +800,26 @@ if __name__ == "__main__":
         # this can be determined with the flags in the header
         version = get_libc_version(libc, arch=arch)
 
-        missing = []
-        for needed_lib in needed:
-            lib_name = get_lib_name(needed_lib)
-            if libraries.get(lib_name, None) is None:
-                missing.append(needed_lib)
+        dependency_libraries, missing = find_library_dependencies(
+            needed, libraries, dont_patch=dont_patch
+        )
 
         ld = libraries.get("ld", None)
         if ld is None:
             if requested_linker:
-                missing.append(requested_linker)
+                missing_names = {get_lib_name(name) for name in missing}
+                if get_lib_name(requested_linker) not in missing_names:
+                    missing.append(requested_linker)
         else:
             log.info(f"ld: {ld}")
 
         if missing:
-            fetch_missing_libraries(missing, libraries, version)
+            fetch_missing_libraries(list(missing), libraries, version)
+            # Include successfully fetched transitive dependencies in the set
+            # of libraries that must have their own DT_NEEDED entries patched.
+            dependency_libraries, _ = find_library_dependencies(
+                needed, libraries, dont_patch=dont_patch
+            )
 
         # it's possible that fetching the interpreter failed
         ld = libraries.get("ld", None)
@@ -741,6 +873,17 @@ if __name__ == "__main__":
 
     if do_patch:
         print()
+        # Paths may have changed after --libs moved the discovered libraries.
+        dependency_libraries, _ = find_library_dependencies(
+            needed, libraries, dont_patch=dont_patch
+        )
+        if dependency_libraries:
+            log.info("Patching shared library dependencies")
+            patch_library_dependencies(
+                dependency_libraries,
+                libraries,
+                use_patchelf=args.use_patchelf,
+            )
         if args.use_patchelf:
             log.info("Patching binary using patchelf")
             binary = patch_binary_patchelf(binary, libraries, output=args.output, dont_patch=dont_patch)

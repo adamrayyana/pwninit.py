@@ -5,8 +5,11 @@ import struct
 def is_elf(path):
     if not os.path.isfile(path):
         return False
-    with open(path, "rb") as f:
-        return f.read(4) == b"\x7fELF"
+    try:
+        with open(path, "rb") as f:
+            return f.read(4) == b"\x7fELF"
+    except PermissionError:
+        return False
 
 
 def get_debug_link(elf):

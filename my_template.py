@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 from pwn import *
+import os
 from keystone import *
 from capstone import *
 
@@ -36,19 +37,25 @@ class LogAddressHex:
 
 logx = LogAddressHex()
 
+def debugger_args():
+    if args.GEF:
+        gef_path = os.path.expanduser(os.environ.get("GEF_PATH", "~/.local/share/gef/gef.py"))
+        return ["-nx", "-ex", f"source {{gef_path}}"]
+    return None
+
 def start_local(argv=[], *a, **kw):
     '''Execute the target binary locally'''
     kw['env'] = {{"SHELL": "/bin/sh"}}
-    if args.GDB:
-        return gdb.debug([exe.path] + argv, gdbscript=gdbscript, *a, **kw)
+    if args.GDB or args.GEF:
+        return gdb.debug([exe.path] + argv, gdbscript=gdbscript, gdb_args=debugger_args(), *a, **kw)
     else:
         return process([exe.path] + argv, *a, **kw)
 
 def start_remote(argv=[], *a, **kw):
     '''Connect to the process on the remote host'''
     io = connect(host, port)
-    if args.GDB:
-        gdb.attach(io, gdbscript=gdbscript)
+    if args.GDB or args.GEF:
+        gdb.attach(io, gdbscript=gdbscript, gdb_args=debugger_args())
     return io
 
 def start(argv=[], *a, **kw):

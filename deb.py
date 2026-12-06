@@ -1,13 +1,11 @@
 import os
 import shutil
-import socket
 import tarfile
 import tempfile
 
 import requests
 import zstandard
 from requests.adapters import HTTPAdapter
-from urllib3.util import connection as urllib3_connection
 from urllib3.util.retry import Retry
 
 import utils
@@ -31,19 +29,12 @@ class DebPackage:
         )
         session.mount("http://", HTTPAdapter(max_retries=retries))
         session.mount("https://", HTTPAdapter(max_retries=retries))
-        # Launchpad's CDN commonly publishes IPv6 addresses even on systems
-        # whose IPv6 route is unusable. urllib3 tries those addresses first and
-        # can time out without reaching the working IPv4 endpoint.
-        allowed_gai_family = urllib3_connection.allowed_gai_family
-        urllib3_connection.allowed_gai_family = lambda: socket.AF_INET
         try:
             r = session.get(url, stream=True, timeout=(10, 60))
         except Exception as exception:
             self.error = str(exception)
             session.close()
             return
-        finally:
-            urllib3_connection.allowed_gai_family = allowed_gai_family
         if r.status_code != 200:
             self.error = f"GET request returned {r.status_code}"
             r.close()
