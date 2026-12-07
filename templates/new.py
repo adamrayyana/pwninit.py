@@ -75,6 +75,44 @@ def cyc(x):
     return cyclic(x, n=n)
 
 
+def s(*k, **a):
+    p.send(*k, **a)
+
+
+def sl(*k, **a):
+    p.sendline(*k, **a)
+
+
+def sa(*k, **a):
+    p.sendafter(*k, **a)
+
+
+def sla(*k, **a):
+    p.sendlineafter(*k, **a)
+
+
+def r(*k, **a):
+    return p.recv(*k, **a)
+
+
+def ru(*k, **a):
+    return p.recvuntil(*k, **a)
+
+
+def rl(*k, **a):
+    return p.recvline(*k, **a)
+
+
+def rlc(*k, **a):
+    return p.recvline_contains(*k, **a)
+
+
+def rlse(x=None):
+    if x is None:
+        return eval(p.recvline().split()[-1])
+    return p.recvline_contains(x).split()[-1]
+
+
 gdbscript = """
 b *(main+0)
 continue
